@@ -43,7 +43,7 @@ Development tests use only Node.js built-in modules; they are not shipped as app
 node --test tests/errorbrief.test.cjs
 ```
 
-The complete package includes a GitHub Actions test workflow and a GitHub Pages workflow. The current GitHub repository contains the project README and MIT license; the runnable source, tests, and workflow files are in the delivered ZIP and have not yet been committed to the repository.
+The complete package includes a GitHub Actions test workflow and a GitHub Pages workflow. The repository includes the runnable source, tests, and GitHub Actions workflows. GitHub Pages is deployed from the repository root when Pages is enabled for this repository.
 
 ## Browser verification
 
