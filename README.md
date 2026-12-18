@@ -43,7 +43,7 @@ Development tests use only Node.js built-in modules; they are not shipped as app
 node --test tests/errorbrief.test.cjs
 ```
 
-The complete package includes a GitHub Actions test workflow and a GitHub Pages workflow. The repository includes the runnable source, tests, and GitHub Actions workflows. GitHub Pages is deployed from the repository root when Pages is enabled for this repository.
+The complete package includes a GitHub Actions test workflow and a GitHub Pages workflow. The repository includes the runnable source, tests, and GitHub Actions workflows. The Pages workflow uses the Actions deployment method and publishes the repository root. If the workflow cannot create the Pages site, a repository owner must enable it once under **Settings → Pages → Build and deployment → Source: GitHub Actions** (private-repository Pages availability depends on the GitHub plan).
 
 ## Browser verification
 
