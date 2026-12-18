@@ -4,8 +4,8 @@ ErrorBrief is a small, free, offline browser tool for turning pasted logs and UT
 
 ## Run it
 
-1. Download or clone this repository.
-2. Open `index.html` directly in current Chrome or Edge on Windows 11.
+1. Download the complete ErrorBrief ZIP package attached with this delivery.
+2. Extract it and open `ErrorBrief/index.html` directly in current Chrome or Edge on Windows 11.
 3. Paste a log, drop a `.log` / `.txt` file, or load one of the labelled synthetic samples.
 4. Set context and redaction options, then choose **Generate report**.
 5. Inspect every group and redaction. Copy the Markdown report or download Markdown, plain text, or the complete redacted log.
@@ -43,11 +43,11 @@ Development tests use only Node.js built-in modules; they are not shipped as app
 node --test tests/errorbrief.test.cjs
 ```
 
-GitHub Actions runs this command on pushes and pull requests. GitHub Pages workflow is included and publishes the repository root when Pages is configured to use GitHub Actions.
+The complete package includes a GitHub Actions test workflow and a GitHub Pages workflow. The current GitHub repository contains the project README and MIT license; the runnable source, tests, and workflow files are in the delivered ZIP and have not yet been committed to the repository.
 
 ## Browser verification
 
-The automated Node test suite checks extraction and export helpers. Direct `file://` operation was exercised in Chromium 144.0.7559.96 in the build environment: the page loaded, the embedded Blob worker processed a sample, and a Markdown download completed. This container had an organization URL-block policy that had to be temporarily disabled for the browser test and was restored afterward. This does not substitute for a separate Windows 11 Chrome / Edge verification.
+The delivered automated Node test suite checks extraction and export helpers (21 passing tests). Direct `file://` operation was exercised in Chromium 144.0.7559.96 in the build environment: the page loaded, the embedded Blob worker processed a sample, and a Markdown download completed. This container had an organization URL-block policy that had to be temporarily disabled for the browser test and was restored afterward. This does not substitute for a separate Windows 11 Chrome / Edge verification.
 
 ## License
 
