@@ -1,0 +1,12 @@
+{
+  "name": "errorbrief",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Offline, evidence-preserving log report generator",
+  "scripts": {
+    "test": "node --test tests/errorbrief.test.cjs"
+  },
+  "engines": {
+    "node": ">=20"
+  }
+}
