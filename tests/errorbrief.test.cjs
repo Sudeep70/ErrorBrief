@@ -145,9 +145,9 @@ test('file metadata and all report-editing controls invalidate stale results', (
   assert.match(html, /URL\.revokeObjectURL\(workerUrl\)/);
 });
 
-function exportReport(result, excluded = new Set()) {
+function exportReport(result, excluded = new Set(), detailed = false, plain = false) {
   const source = html.slice(html.indexOf('function safeFence('), html.indexOf('function renderReport('));
-  return vm.runInNewContext(source + ';buildReport(result, excluded)', { result, excluded, Set });
+  return vm.runInNewContext(source + ';buildReport(result, excluded, detailed, plain)', { result, excluded, detailed, plain, Set });
 }
 const postgres = '2026-12-18T17:25:12.711Z ERROR [postgres-primary] host=db-prod-01 pid=18422 db=orders_prod user=app_writer trace_id=tr_99481a7c sqlstate=40P01 detail="Process 18422 waits for ShareLock on transaction 9481203; blocked by process 18390." query="UPDATE orders SET status = $1 WHERE id = $3"';
 test('duplicate PostgreSQL errors group despite final blank line', () => {
@@ -176,9 +176,143 @@ test('relaxed exports retain distinct evidence but do not repeat identical varia
   const a='2026-01-01 10:00:00 ERROR - BoomException: same';
   const b='2026-01-01 10:01:00 ERROR - BoomException: same';
   const r=run(`${a}\n${b}\n${b}`, {relaxed:true});
-  const report=exportReport(r);
+  const report=exportReport(r, new Set(), true);
   assert.equal(report.split(a).length-1,1);
   assert.equal(report.split(b).length-1,1);
   assert.match(report,/Distinct original variants/);
   assert.doesNotMatch(exportReport(r,new Set([1])),/BoomException/);
+});
+
+test('bare Java exceptions and test failures are detected without ERROR prefix', () => {
+ const r=run('java.lang.NullPointerException: missing\n at app.Main.run(Main.java:3)\nINFO ready\nFAIL src/App.test.js');
+ assert.equal(r.groups.length,2);assert.match(r.groups[0].representative.text,/Main.java:3/);
+});
+test('logged Java header and exception stack remain a single useful block', () => {
+ const r=run('2026-01-01T10:00:00Z ERROR Startup failed\norg.demo.BeanCreationException: bad\n at app.Main.run(Main.java:3)\nINFO ready');
+ assert.equal(r.blocks,1);assert.match(r.groups[0].representative.text,/BeanCreationException/);assert.doesNotMatch(r.groups[0].representative.text,/INFO ready/);
+});
+test('unfinished Python traceback cannot swallow the next timestamped event', () => {
+ const r=run('Traceback (most recent call last):\n  File "a.py", line 1\n    work()\n2026-01-01T10:00:00Z INFO recovered\n2026-01-01T10:00:01Z ERROR separate');
+ assert.equal(r.groups.length,2);assert.doesNotMatch(r.groups[0].representative.text,/recovered|separate/);
+});
+test('zero error counters are not failures; JSON error severity is recognized', () => {
+ assert.equal(run('INFO ERROR=0 failed=0 errors=0').blocks,0);
+ assert.equal(run('{"level":"error","message":"connection lost"}').blocks,1);
+});
+test('timestamps normalize without erasing component, message or file differences', () => {
+ const r=run('2026-01-01T10:00:00Z ERROR [db] failed\n2026-01-01T10:01:00Z ERROR [db] failed\n2026-01-01T10:01:00Z ERROR [api] failed',{relaxed:true});
+ assert.equal(r.groups.length,2);assert.equal(r.groups[0].count,2);
+});
+test('secret discovered later masks earlier references and descriptions', () => {
+ const r=run('ERROR leaked value abc123\nINFO password=abc123',{problem:'abc123'});
+ assert.doesNotMatch(r.fullLog,/abc123/);assert.doesNotMatch(r.groups[0].representative.text,/abc123/);assert.doesNotMatch(r.problem,/abc123/);assert.equal(r.redactionTotal,3);
+});
+test('short and overlapping custom masks never corrupt placeholders or count absent strings', () => {
+ const r=run('ERROR abcd a',{custom:['a','abcd','not-present']});
+ assert.equal(r.redactionTotal,2);assert.match(r.fullLog,/\[REDACTED_CUSTOM_\d+\] \[REDACTED_CUSTOM_\d+\]$/);
+ assert.equal(run('ERROR safe',{custom:['absent']}).redactionTotal,0);
+});
+test('a private key remains masked when its lines appear in an error block or context', () => {
+ const r=run('ERROR key\n-----BEGIN PRIVATE KEY-----\nERROR hidden-key-material\n-----END PRIVATE KEY-----\nINFO end',{context:3});
+ assert.doesNotMatch(JSON.stringify(r),/hidden-key-material/);
+ assert.match(r.fullLog,/REDACTED_PRIVATE_KEY/);
+ assert.equal(r.fullLog.split('\n').length,5);
+});
+test('database URI credentials redact while unrelated assignment suffixes do not', () => {
+ const r=run('ERROR postgres://alice:db-secret@localhost/app\nINFO notpassword=ordinary');
+ assert.doesNotMatch(r.fullLog,/alice|db-secret/);assert.match(r.fullLog,/notpassword=ordinary/);
+});
+test('exclusion also removes context owned only by the excluded group', () => {
+ const r=run('private-context\nERROR first\nINFO middle\nINFO gap\npublic-context\nERROR second',{context:1});
+ const report=exportReport(r,new Set([1]));assert.doesNotMatch(report,/private-context|ERROR first/);assert.match(report,/public-context|ERROR second/);
+});
+test('compact reports remain bounded for many timestamp variants; detailed export keeps them', () => {
+ const input=Array.from({length:1000},(_,i)=>`2026-01-01T10:00:${String(i).padStart(3,'0')}Z ERROR database disconnected`).join('\n');
+ const r=run(input,{relaxed:true});assert.equal(r.groups.length,1);
+ const compact=exportReport(r);assert.ok(compact.length<input.length/10);assert.match(compact,/1000 occurrences/);
+ assert.match(exportReport(r,new Set(),true),/10:00:999Z/);
+});
+test('compact export explicitly limits unique groups; detailed export includes every group', () => {
+ const r=run(Array.from({length:100},(_,i)=>`ERROR unique failure ${i}`).join('\n'));
+ assert.doesNotMatch(exportReport(r),/ERROR unique failure 99/);assert.match(exportReport(r),/80 additional groups omitted/);
+ assert.match(exportReport(r,new Set(),true),/ERROR unique failure 99/);
+});
+test('plain text export preserves literal markdown in evidence', () => {
+ const r=run('ERROR failed\n at literal # heading ```text');
+ const text=exportReport(r,new Set(),true,true);assert.match(text,/at literal # heading ```text/);assert.doesNotMatch(text,/# ErrorBrief report/);
+});
+test('large code-fence input cannot overflow the call stack', () => {
+ const r=run('ERROR '+('` x '.repeat(140000)));
+ assert.doesNotThrow(()=>exportReport(r,new Set(),true));
+});
+
+// Simulated DOM tests exercise application handlers and rendering without a browser.
+function appHarness() {
+ const elements=new Map(),created=[],workers=[],revoked=[];
+ class Element {
+  constructor(tag='div'){this.tag=tag;this.children=[];this.events={};this.dataset={};this.value='';this.checked=false;this.disabled=false;this.classList={add(){},remove(){}};created.push(this);}
+  set id(value){this._id=value;elements.set(value,this)} get id(){return this._id}
+  append(...nodes){this.children.push(...nodes)}
+  addEventListener(name,handler){this.events[name]=handler}
+  set textContent(value){this._text=String(value);this.children=[]} get textContent(){return this._text||''}
+  set innerHTML(value){this.children=[];this._html=value} get innerHTML(){return this._html||''}
+  remove(){} click(){this.events.click?.({target:this})}
+ }
+ const document={getElementById:id=>elements.get(id),createElement:tag=>new Element(tag),createTextNode:text=>({textContent:text}),querySelectorAll:selector=>selector==='[data-exclude]:checked'?created.filter(x=>x.dataset.exclude&&x.checked):[],body:new Element('body')};
+ for(const id of ['logInput','lineMeta','sizeMeta','inputBadge','context','groupMode','maskEmail','maskHome','customSecrets','problem','expected','status','report','reportBadge','generate','cancel','fileInput','dropzone','clear']){const el=new Element();el.id=id;}
+ elements.get('context').value='1';elements.get('groupMode').value='relaxed';
+ class Worker{constructor(){workers.push(this)}postMessage(data){this.request=data}terminate(){this.terminated=true}}
+ const context={document,TextEncoder,Map,Set,Error,String,Math,RegExp,Blob:class{},Worker,URL:{createObjectURL:()=> 'blob:unit-test',revokeObjectURL:url=>revoked.push(url)},navigator:{},setTimeout:()=>{},console};
+ const script=html.match(/<script>([\s\S]*?)<\/script>/)[1];
+ const api=vm.runInNewContext(script+';({generate,invalidate,loadFile,render:(r)=>{currentResult=r;renderReport(r)},result:()=>currentResult})',context);
+ return {api,elements,created,workers,revoked};
+}
+test('editing while processing terminates worker, invalidates results and re-enables Generate', () => {
+ const h=appHarness();h.elements.get('logInput').value='ERROR bad';h.api.generate();
+ assert.equal(h.elements.get('generate').disabled,true);const old=h.workers[0];
+ h.api.invalidate();assert.equal(old.terminated,true);assert.equal(h.elements.get('generate').disabled,false);
+ old.onmessage({data:{id:old.request.id,type:'result',result:run('ERROR stale')}});
+ assert.equal(h.api.result(),null);assert.equal(h.elements.get('reportBadge').textContent,'Out of date');assert.equal(h.revoked.length,1);
+});
+test('worker error releases Blob URL and permits another attempt', () => {
+ const h=appHarness();h.elements.get('logInput').value='ERROR bad';h.api.generate();h.workers[0].onerror();
+ assert.equal(h.workers[0].terminated,true);assert.equal(h.revoked.length,1);assert.equal(h.elements.get('generate').disabled,false);
+});
+test('late file read cannot overwrite subsequent edits or a newer file', async () => {
+ const h=appHarness();let finish;const old=h.api.loadFile({name:'old.log',size:10,text:()=>new Promise(resolve=>finish=resolve)});
+ await h.api.loadFile({name:'new.log',size:10,text:async()=> 'ERROR new'});finish('ERROR old');await old;
+ assert.equal(h.elements.get('logInput').value,'ERROR new');
+ let finishAgain;const pending=h.api.loadFile({name:'pending.log',size:10,text:()=>new Promise(resolve=>finishAgain=resolve)});
+ h.elements.get('logInput').value='manual edit';h.api.invalidate();finishAgain('ERROR old');await pending;
+ assert.equal(h.elements.get('logInput').value,'manual edit');
+});
+test('rendering ten thousand duplicates does not eagerly create ten thousand DOM nodes', () => {
+ const h=appHarness(),r=run(Array(10000).fill('ERROR repeated').join('\n'));
+ h.api.render(r);assert.ok(h.created.length<150,`created ${h.created.length} nodes`);
+ assert.equal(h.created.filter(x=>x.tag==='pre').length,1);
+ assert.match(h.elements.get('reportSize').textContent,/fewer bytes/);
+ const inspect=h.created.find(x=>x.tag==='details'&&x.className==='variant');inspect.open=true;inspect.events.toggle();
+ assert.equal(h.created.filter(x=>x.tag==='pre').length,26);
+});
+test('unique groups render in batches and details lazily', () => {
+ const h=appHarness();h.api.render(run(Array.from({length:1000},(_,i)=>`ERROR unique ${i}`).join('\n')));
+ assert.equal(h.created.filter(x=>x.tag==='details'&&x.className==='group').length,20);
+ assert.equal(h.created.filter(x=>x.tag==='pre').length,3);
+ const more=h.created.find(x=>x.tag==='button'&&x.textContent.startsWith('Show next groups'));more.click();
+ assert.equal(h.created.filter(x=>x.tag==='details'&&x.className==='group').length,40);
+});
+test('large-log measurement: compact report size and processing duration', t => {
+ const input=Array.from({length:60000},(_,i)=>`2026-01-01T10:00:${String(i).padStart(5,'0')}Z ERROR [database] Connection refused at db.internal:5432`).join('\n');
+ const start=performance.now(),r=run(input,{relaxed:true}),report=exportReport(r),elapsed=performance.now()-start;
+ assert.equal(r.groups.length,1);assert.equal(r.groups[0].count,60000);assert.ok(report.length<2000);
+ t.diagnostic(JSON.stringify({sourceBytes:Buffer.byteLength(input),reportBytes:Buffer.byteLength(report),occurrences:r.blocks,groups:r.groups.length,elapsedMs:Math.round(elapsed)}));
+});
+
+test('JVM uncaught exception header is recognized', () => {
+ const r=run('Exception in thread "main" java.lang.IllegalStateException: bad\n at app.Main.main(Main.java:1)');
+ assert.equal(r.blocks,1);assert.match(r.groups[0].representative.text,/Main.java:1/);
+});
+test('lowercase severity prefixes are detected and normalized', () => {
+ const r=run('[error] socket closed\nERROR socket closed',{relaxed:true});
+ assert.equal(r.blocks,2);assert.equal(r.groups.length,1);
 });

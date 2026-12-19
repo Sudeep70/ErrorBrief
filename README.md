@@ -1,53 +1,67 @@
 # ErrorBrief
 
-ErrorBrief is a small, free, offline browser tool for turning pasted logs and UTF-8 `.log` / `.txt` files into concise, evidence-preserving reports. It is a heuristic extractor, **not an AI root-cause detector**.
+[Open ErrorBrief](https://sudeep70.github.io/ErrorBrief/)
 
-## Run it
+A free, offline browser tool that extracts recognizable failures from logs, groups repeated messages, masks recognized credentials, and produces a compact report. It does not diagnose root causes.
 
-1. Download the complete ErrorBrief ZIP package attached with this delivery.
-2. Extract it and open `ErrorBrief/index.html` directly in current Chrome or Edge on Windows 11.
-3. Paste a log, drop a `.log` / `.txt` file, or load one of the labelled synthetic samples.
-4. Set context and redaction options, then choose **Generate report**.
-5. Inspect every group and redaction. Copy the Markdown report or download Markdown, plain text, or the complete redacted log.
+## Use it
 
-No installation, server, API key, account, internet connection, or browser extension is required for normal use. The application has no external dependencies, fonts, scripts, or network requests. The processing worker is created from an embedded Blob. If the browser blocks clipboard access for a `file://` page, ErrorBrief tries a temporary textarea + `execCommand('copy')` fallback.
+Open the site or download `index.html` from this repository and open it locally. Paste a log, drop a UTF-8 `.log` or `.txt` file, or choose a synthetic sample. Click **Generate report**, review the evidence and redactions, then copy or download the report.
 
-## Features and behavior
+No setup, API key, account, backend or external runtime is required. The application uses an embedded Web Worker, no external scripts, and no network requests. Clipboard access depends on browser permissions; a local copy fallback is included.
 
-- 5 MiB input limit; oversized files and pasted text are rejected without truncation.
-- Recognizes common `ERROR`, `FATAL`, exception, failed-build, and Python traceback indicators.
-- Keeps Java exception headers, stack frames, nested causes, suppressed sections, and `... N more` lines together where recognized.
-- Adds configurable surrounding context (0–20 lines; default 3), merges overlapping context windows, and retains original 1-based line numbers.
-- Groups exact original error blocks by default. Optional relaxed grouping strips recognized leading timestamps and log-level prefixes only; every original variant remains available for inspection.
-- Detects likely credentials in authorization headers, bearer tokens, private-key blocks, secret assignments, URL userinfo, and sensitive URL query parameters. Optional email/home-path masking and custom literal redaction are available.
-- Reuses stable placeholders for repeated values. Redaction runs across the full-log export, error blocks, context, occurrence previews, and optional user descriptions.
-- Explicit group exclusions are recorded in the exported report. No automatic report-length truncation is applied.
+## What gets reduced
 
-## Heuristic limitations
+- Repeated messages are grouped by default after removing recognized leading timestamps and severity prefixes. Component names, message contents, numeric values and stack-frame locations remain significant. Exact grouping is also available.
+- Trailing blank separators do not split otherwise identical blocks. Internal whitespace and original line references are preserved.
+- A compact report shows one representative per group, up to 20 groups, and one surrounding line on each side by default. Repeated occurrence references are abbreviated after 12 entries. Each block preview is limited to 80 lines / 12,000 characters. Every limit is stated in the output.
+- **Detailed export** includes all non-excluded groups, all occurrence references and every distinct original variant without preview limits. Identical blocks are still printed once.
+- **Download complete redacted log** preserves the entire log content after masking and newline normalization, including lines not recognized as failures. It is unaffected by report exclusions.
+- The UI displays actual Markdown bytes versus input bytes. Short or mostly unique logs can produce a larger report because of formatting; no reduction is promised for every input.
 
-Log formats vary. Extraction can miss errors, split unusual multiline blocks, or include false positives. Relaxed grouping is deliberately limited to leading timestamp / log-level prefixes and does not prove that two failures share a cause. The first observed error is not necessarily the root cause. ErrorBrief does not diagnose, repair, or infer causes.
+Groups render 20 at a time. Only the first three are expanded initially. Occurrence text is created on demand in batches of 25, so a log with thousands of duplicates does not create thousands of hidden elements on first render.
 
-Automatic secret detection is conservative and incomplete. It can miss secrets in unfamiliar formats, encoded values, arbitrary prose, binary content, or custom application fields. The `Redaction limitation fixture` intentionally contains a fake secret in an unfamiliar context so this limitation can be observed. Review the entire redacted report and complete-log export before sharing. Add exact values to custom redaction when needed.
+## Extraction and context
+
+Recognizes common error/fatal severity markers, JSON error severity, failed builds, test failures, standalone Java/JavaScript exception names, JVM uncaught exception headers and Python tracebacks. Keeps recognized stack frames, nested causes, suppressed sections and elided frames together. A new timestamped or levelled event ends the preceding stack block.
+
+Context is configurable from 0–20 lines. Overlapping context is deduplicated with original line references. Excluding a group also removes context belonging only to that group. Blank context lines are omitted. Context is collected around each group's first occurrence; inspect other occurrences or the complete log for later surrounding events.
+
+The 5 MiB limit applies to the input, which is rejected rather than silently truncated when oversized. Compact report preview limits do not discard the underlying log.
+
+## Redaction
+
+Recognizes authorization headers, bearer tokens, complete private-key blocks, common secret assignments/query parameters, and credentials in HTTP and common database URLs. Email and user-home masking are optional. Add custom literal strings for internal hostnames, database names, usernames or secrets in unfamiliar formats.
+
+All inputs are scanned for known values before replacement. A secret discovered later is also masked in earlier references. Longest matching values are replaced in one pass, so short or overlapping literals cannot rewrite generated placeholders. Counts represent actual replacements in the source and optional descriptions, not repeated rendering of the same text. Multiline masks retain blank lines to preserve original line numbering.
+
+**Automatic detection can miss secrets.** No matches does not mean safe to share. Internal metadata is not automatically treated as a credential. Review every export. The redaction limitation sample intentionally demonstrates a missed fake secret.
 
 ## Privacy
 
-All parsing, grouping, and redaction occur in the current browser tab. There are no uploads, API calls, analytics, telemetry, accounts, cookies, or external resources. The application does not use `localStorage`, IndexedDB, or automatic persistence. Input and redaction mappings remain in page memory while the tab is open; clearing the page or closing the tab releases that in-memory state. The browser may retain downloaded files according to its own download behavior.
+No uploads, analytics, cookies, localStorage, IndexedDB or automatic saving. The source and masking data stay in page memory. No unredacted replacement map is sent back to the UI by the worker. Clearing the page cancels processing and invalidates previous results. Late file reads and old worker responses cannot overwrite newer edits.
 
-The original log is shown only in the clearly labelled Original Log pane. Export actions use redacted content. Filenames are not added to reports. Do not assume that automatic detection catches every secret.
+Downloaded files remain on your device according to your browser's download behavior. Original input remains visible in the Original Log pane; report exports use redacted text.
 
-## Tests
+## Verification
 
-Development tests use only Node.js built-in modules; they are not shipped as application dependencies.
+Development tests need Node.js 20 or newer, with no package installation:
 
-```bash
+```sh
 node --test tests/errorbrief.test.cjs
 ```
 
-The complete package includes a GitHub Actions test workflow and a GitHub Pages workflow. The repository includes the runnable source, tests, and GitHub Actions workflows. The Pages workflow uses the Actions deployment method and publishes the repository root. If the workflow cannot create the Pages site, a repository owner must enable it once under **Settings → Pages → Build and deployment → Source: GitHub Actions** (private-repository Pages availability depends on the GitHub plan).
+The review suite contains 47 tests covering extraction, grouping, exports, masking, exclusions, input limits, large repeated logs, and application event/rendering behavior through a simulated DOM. The simulated DOM tests are not a substitute for real-browser testing.
 
-## Browser verification
+A synthetic Node run processed 60,000 timestamp-varied copies of one error (4,799,999 input bytes) into one group and a 606-byte compact Markdown report in approximately 116 ms. The test prints timing on each run; performance depends on hardware and log structure. This measures processing and export generation, excluding browser rendering, file loading and clipboard access. The compact report intentionally retains one representative; detailed export preserves the variants.
 
-The delivered automated Node test suite checks extraction and export helpers (21 passing tests). Direct `file://` operation was exercised in Chromium 144.0.7559.96 in the build environment: the page loaded, the embedded Blob worker processed a sample, and a Markdown download completed. This container had an organization URL-block policy that had to be temporarily disabled for the browser test and was restored afterward. This does not substitute for a separate Windows 11 Chrome / Edge verification.
+Visual browser, actual clipboard, download and direct `file://` checks for this revision remain outstanding: the review browser blocked the temporary preview URL. No browser security setting was changed.
+
+GitHub Actions runs the Node suite on pull requests and main. The Pages workflow publishes main after merge. A PR does not update the live site until merged and successfully deployed.
+
+## Limitations
+
+Parsing is heuristic: unusual formats may be missed or split, and generic failure wording may produce false positives. Grouping does not prove a common cause. Request IDs and dynamic values in the message are deliberately not normalized. Compact reports may omit groups and shorten evidence as described above; use detailed export or the full log when completeness matters. Detailed exports and inputs with many unique errors or secrets can still consume substantial memory.
 
 ## License
 
