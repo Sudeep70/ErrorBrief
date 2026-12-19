@@ -16,7 +16,7 @@
 <div class="meta"><span id="lineMeta">0 lines</span><span id="sizeMeta">0 B / 5 MiB</span></div>
 <div class="actions"><button class="btn primary" id="generate">Generate report</button><label class="btn filelabel">Open .log / .txt<input type="file" id="fileInput" accept=".log,.txt,text/plain"></label><button class="btn ghost" id="clear">Clear all</button><button class="btn ghost" id="cancel" disabled>Cancel</button></div>
 <div class="samplebar"><label>Load a synthetic sample</label><div class="samplebuttons"><button class="btn" data-sample="spring">Spring Boot / Maven</button><button class="btn" data-sample="docker">Docker</button><button class="btn" data-sample="js">JavaScript</button><button class="btn" data-sample="actions">GitHub Actions</button><button class="btn" data-sample="miss">Redaction limitation fixture</button></div></div>
-<div class="settings"><div class="field"><label for="context">Context lines (before / after)</label><input id="context" type="number" min="0" max="20" value="3"></div><div class="field"><label for="groupMode">Grouping</label><select id="groupMode"><option value="exact">Exact original text (default)</option><option value="relaxed">Relaxed: ignore timestamp / level prefix</option></select></div></div>
+<div class="settings"><div class="field"><label for="context">Context lines (before / after)</label><input id="context" type="number" min="0" max="20" value="1"></div><div class="field"><label for="groupMode">Grouping</label><select id="groupMode"><option value="relaxed">Group repeated messages (ignore timestamp / level)</option><option value="exact">Exact original text</option></select></div></div>
 <div class="checks"><label><input type="checkbox" id="maskEmail"> Mask email addresses</label><label><input type="checkbox" id="maskHome"> Mask user-home paths</label></div>
 <div class="field"><label for="customSecrets">Custom literal strings to redact (one per line)</label><textarea id="customSecrets" placeholder="Paste exact values that must be masked"></textarea></div>
 <div class="field"><label for="problem">Problem description (optional)</label><textarea id="problem" placeholder="What were you doing when this occurred?"></textarea></div>
@@ -31,52 +31,88 @@
 'use strict';
 function errorBriefWorker(){
 const MAX=5*1024*1024;
-const isError=s=>/(\bERROR\b|\bFATAL\b|\bSEVERE\b|\bCRITICAL\b|\bException\b|\bError:\s|\bfailed\b|BUILD FAILURE|BUILD FAILED|FAILURE: Build failed|Traceback \(most recent call last\)|\bCaused by:|\bSuppressed:)/i.test(s);
-const isContinuation=s=>/^\s+(at\s+|\.\.\.\s+\d+ more|Caused by:|Suppressed:|\.\.\.|[\w.$]+(?:Exception|Error)(?::|$))/.test(s)||/^\s*File ".+", line \d+/.test(s)||/^\s*\^+\s*$/.test(s)||/^\s*$/ .test(s);
-function detect(lines){let starts=[];for(let i=0;i<lines.length;i++){if(isError(lines[i])) starts.push(i)}let blocks=[];for(const start of starts){let end=start;let traceback=/Traceback \(most recent call last\):/.test(lines[start]);let java=/Exception|Error|Caused by:|Suppressed:/.test(lines[start]);if(traceback){let j=start+1;while(j<lines.length){end=j;if(isError(lines[j]))break;j++}}else if(java){let j=start+1;while(j<lines.length){const s=lines[j];if(/^\s*(at\s+|Caused by:|Suppressed:|\.\.\.\s+\d+ more)/.test(s)||/^\s*$/.test(s)){end=j;j++;continue}if(/^\s+/.test(s)&&!isError(s)){end=j;j++;continue}break}}else{let j=start+1;while(j<lines.length&&isContinuation(lines[j])){end=j;j++}}while(end>start&&/^\s*$/.test(lines[end]))end--;blocks.push({start,end})}
-// Merge overlapping detected blocks, preserving full original ranges.
-const merged=[];for(const b of blocks){const last=merged[merged.length-1];if(last&&b.start<=last.end){last.end=Math.max(last.end,b.end)}else merged.push({...b})}return merged}
-function relaxedKey(block){return block.split('\n').map(s=>s.replace(/^\s*(?:\[[^\]]+\]\s*)?(?:\d{4}-\d\d-\d\d[T ][\d:.+,Z-]+\s+)?(?:\w+\s+)?(?:ERROR|FATAL|WARN|INFO|DEBUG)\s*[:\]-]?\s*/i,'')).join('\n')}
-function redactFactory(opts){const map=new Map(),counts=new Map();let seq=0;const replace=(value,kind)=>{const key=String(value);if(/^\[REDACTED_[A-Z_]+_\d+\]$/.test(key))return key;if(!map.has(key)){seq++;map.set(key,{value:key,category:kind,placeholder:`[REDACTED_${kind.toUpperCase()}_${seq}]`})}counts.set(kind,(counts.get(kind)||0)+1);return map.get(key).placeholder};
-function apply(text){let s=String(text??'');for(const entry of map.values()){if(entry.value)s=s.split(entry.value).join(entry.placeholder)}const patterns=[
-{kind:'PRIVATE_KEY',re:/-----BEGIN ([A-Z ]*PRIVATE KEY)-----[\s\S]*?-----END \1-----/g},
-{kind:'AUTH',re:/(\bAuthorization\s*:\s*)(?:Basic|Bearer)\s+[^\s,;]+/gi,fn:(m,prefix)=>prefix+replace(m.slice(prefix.length),'AUTH')},
-{kind:'TOKEN',re:/\b(Bearer)\s+[A-Za-z0-9._~+\/-]+=*/gi,fn:m=>'Bearer '+replace(m.replace(/^Bearer\s+/i,'').trim(),'TOKEN')},
-{kind:'URL_CREDENTIAL',re:/\b(https?:\/\/)([^\s/@:]+):([^\s/@]+)@/gi,fn:(m,scheme,user,password)=>scheme+replace(user,'URL_USER')+':'+replace(password,'URL_PASSWORD')+'@'},
-{kind:'URL_QUERY',re:/([?&](?:password|passwd|token|api[_-]?key|secret|access[_-]?key|client_secret)=)(?:"[^"]*"|'[^']*'|[^&#\s"']+)/gi,fn:(m,prefix)=>prefix+replace(m.slice(prefix.length).replace(/^['"]|['"]$/g,''),'URL_QUERY')},
-{kind:'ASSIGNMENT',re:/((?:["']?)(?:password|passwd|token|api[_-]?key|secret|client_secret|access[_-]?key)(?:["']?)\s*[=:]\s*)("[^"]*"|'[^']*'|[^\s,;]+)/gi,fn:(m,prefix,value)=>prefix+replace(value.replace(/^['"]|['"]$/g,''),'SECRET')}
-];for(const p of patterns)s=s.replace(p.re,p.fn||((m)=>replace(m,p.kind)));
-if(opts.maskEmail)s=s.replace(/[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/gi,m=>replace(m,'EMAIL'));
-if(opts.maskHome)s=s.replace(/(?:[A-Z]:\\Users\\|\/home\/|\/Users\/)[^\\/\s]+/g,m=>replace(m,'HOME'));
-for(const literal of opts.custom||[]){if(literal)s=s.split(literal).join(replace(literal,'CUSTOM'))}return s}
-return {apply,summary:()=>[...counts].map(([category,count])=>({category,count})),pairs:()=>[...map.values()].map(x=>[x.value,x.placeholder]),total:()=>[...counts.values()].reduce((a,b)=>a+b,0)} }
+const timestamp=/^\s*(?:\[)?\d{4}-\d\d-\d\d[T ][\d:.+,Z-]+(?:\])?\s*/;
+function message(line){return line.replace(/\x1b\[[0-9;]*m/g,'').replace(timestamp,'').replace(/^\s*\[(?:TRACE|DEBUG|INFO|WARN|ERROR|FATAL|SEVERE|CRITICAL)\]\s*/i,'').replace(/^\s*(?:TRACE|DEBUG|INFO|WARN|ERROR|FATAL|SEVERE|CRITICAL)\b\s*[-:]?\s*/i,'')}
+const exception=s=>/^\s*(?:[\w$]+\.)*[\w$]*(?:Exception|Error)(?::|$)/.test(s);
+const severity=s=>/^\s*(?:\[(?:TRACE|DEBUG|INFO|WARN|ERROR|FATAL|SEVERE|CRITICAL)\]|(?:TRACE|DEBUG|INFO|WARN|ERROR|FATAL|SEVERE|CRITICAL)\b)/i.test(s.replace(timestamp,''));
+function isError(s){
+ if(/^\s*(?:\[(?:ERROR|FATAL|SEVERE|CRITICAL)\]|(?:ERROR|FATAL|SEVERE|CRITICAL)\b)(?!\s*[=:]\s*(?:0|false)\b)/i.test(s.replace(timestamp,'')))return true;
+ if(exception(s)||/^\s*(?:Exception in thread\b|Caused by:|Suppressed:|Traceback \(most recent call last\):)/.test(s))return true;
+ if(/\b(?:ERROR|FATAL|SEVERE|CRITICAL)\b(?!\s*[=:]\s*(?:0|false)\b)/.test(s))return true;
+ if(/"(?:level|severity)"\s*:\s*"(?:error|fatal|critical)"/i.test(s))return true;
+ return /(?:\bError:\s|\bfailed\b(?!\s*[=:]\s*(?:0|false)\b)|BUILD FAILURE|BUILD FAILED|^\s*(?:FAIL\s|npm ERR!|##\[error\]))/i.test(s);
+}
+function detect(lines){
+ const blocks=[];
+ for(let i=0;i<lines.length;i++){
+  if(!isError(lines[i]))continue;
+  const start=i,python=/Traceback \(most recent call last\):/.test(lines[i]);
+  let end=i,j=i+1;
+  while(j<lines.length){
+   const s=lines[j];
+   // A new timestamped/levelled event is never swallowed into a stack trace.
+   if(timestamp.test(s)||severity(s))break;
+   if(/^\s*$/.test(s)){j++;continue;}
+   if(/^\s*(?:at\s+|Caused by:|Suppressed:|\.\.\.\s+\d+ more)/.test(s)) {end=j++;continue;}
+   if(exception(s)){
+    // Attach a bare exception header directly after a logged failure or Python frames.
+    if(python||end===start&&!exception(lines[start])){end=j++;if(python)break;continue;}
+    break;
+   }
+   if(/^\s+/.test(s)&&!isError(s)){end=j++;continue;}
+   break;
+  }
+  blocks.push({start,end});i=end;
+ }
+ return blocks;
+}
+function relaxedKey(block){return block.split('\n').map(message).join('\n')}
+function redactFactory(opts){
+ const values=new Map(),counts=new Map();let matcher=null;
+ const escape=s=>s.replace(/[.*+?^${}()|[\]\\]/g,'\\$&');
+ function add(value,category){if(value&&!/^\[REDACTED_[A-Z_]+_\d+\]$/.test(value)&&!values.has(value))values.set(value,{category,placeholder:`[REDACTED_${category}_${values.size+1}]`});}
+ function discover(text){
+  for(const m of text.matchAll(/-----BEGIN ([A-Z ]*PRIVATE KEY)-----[\s\S]*?-----END \1-----/g))add(m[0],'PRIVATE_KEY');
+  for(const m of text.matchAll(/\bAuthorization\s*:\s*((?:Basic|Bearer)\s+[^\s,;"']+)/gi))add(m[1],'AUTH');
+  for(const m of text.matchAll(/\bBearer\s+([A-Za-z0-9._~+\/-]+=*)/gi))add(m[1],'TOKEN');
+  for(const m of text.matchAll(/\b(?:https?|postgres(?:ql)?|mysql|mongodb(?:\+srv)?|redis):\/\/([^\s/@:]+):([^\s/@]+)@/gi)){add(m[1],'URL_USER');add(m[2],'URL_PASSWORD');}
+  for(const m of text.matchAll(/(?:^|[^\w-])(?:["']?)(?:password|passwd|token|api[_-]?key|secret|client_secret|access[_-]?key)(?:["']?)\s*[=:]\s*("[^"\r\n]*"|'[^'\r\n]*'|[^\s,;&}\]"']+)/gi))add(m[1].replace(/^["']|["']$/g,''),'SECRET');
+  if(opts.maskEmail)for(const m of text.matchAll(/[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/gi))add(m[0],'EMAIL');
+  if(opts.maskHome)for(const m of text.matchAll(/(?:[A-Z]:\\Users\\|\/home\/|\/Users\/)[^\\/\s]+/g))add(m[0],'HOME');
+  for(const value of opts.custom||[])add(value,'CUSTOM');
+ }
+ function prepare(texts){for(const text of texts)discover(text);const literals=[...values.keys()].sort((a,b)=>b.length-a.length);matcher=literals.length?new RegExp(literals.map(escape).join('|'),'g'):null;}
+ function apply(text){return matcher?String(text).replace(matcher,value=>{const item=values.get(value);counts.set(item.category,(counts.get(item.category)||0)+1);return item.placeholder+'\n'.repeat((value.match(/\n/g)||[]).length);}):String(text);}
+ return {prepare,apply,summary:()=>[...counts].map(([category,count])=>({category,count})),total:()=>[...counts.values()].reduce((a,b)=>a+b,0)};
+}
 function process(input,opts){
  if(typeof input!=='string')throw Error('Input must be text.');
  const bytes=new TextEncoder().encode(input).length;
  if(bytes>MAX)throw Error('Input exceeds the 5 MiB limit. Nothing was truncated.');
- const lines=input.replace(/\r\n?/g,'\n').split('\n');
- if(lines.length===1&&lines[0]==='')lines.length=0;
+ const normalized=input.replace(/\r\n?/g,'\n'),lines=normalized?normalized.split('\n'):[];
+ const context=Math.max(0,Math.min(20,Number(opts.context)||0));
  const blocks=detect(lines),groups=new Map();
- for(const b of blocks){const text=lines.slice(b.start,b.end+1).join('\n');const key=opts.relaxed?relaxedKey(text):text;if(!groups.has(key))groups.set(key,[]);groups.get(key).push({start:b.start,end:b.end,text})}
- const groupList=[...groups.values()].map(occ=>({occurrences:occ,representative:occ[0]}));
+ for(const b of blocks){const text=lines.slice(b.start,b.end+1).join('\n');const key=opts.relaxed?relaxedKey(text):text;if(!groups.has(key))groups.set(key,[]);groups.get(key).push({...b,text});}
  const red=redactFactory(opts);
- // Establish the stable replacement map and category counts from each original source once.
- const fullLog=red.apply(input),safeProblem=red.apply(opts.problem||''),safeExpected=red.apply(opts.expected||'');
- const redactionSummary=red.summary(),redactionTotal=red.total();
- const contextRanges=groupList.map(g=>({start:Math.max(0,g.representative.start-opts.context),end:Math.min(lines.length-1,g.representative.end+opts.context)}));
- const merged=[];for(const r of contextRanges.sort((a,b)=>a.start-b.start)){const last=merged[merged.length-1];if(last&&r.start<=last.end+1)last.end=Math.max(last.end,r.end);else merged.push({...r})}
- const included=new Set();for(const r of merged)for(let i=r.start;i<=r.end;i++)included.add(i);
+ // Discover across all inputs before replacing: earlier references are masked too.
+ red.prepare([normalized,opts.problem||'',opts.expected||'']);
+ const fullLog=red.apply(normalized),safeProblem=red.apply(opts.problem||''),safeExpected=red.apply(opts.expected||'');
+ const safeLines=fullLog?fullLog.split('\n'):[];
  const extracted=new Set();for(const b of blocks)for(let i=b.start;i<=b.end;i++)extracted.add(i);
- const omittedRepeated=Math.max(0,blocks.reduce((n,b)=>n+(b.end-b.start+1),0)-groupList.reduce((n,g)=>n+(g.representative.end-g.representative.start+1),0));
- const contextWindows=merged.map(r=>({start:r.start+1,end:r.end+1,lines:lines.slice(r.start,r.end+1).map((line,i)=>({line:r.start+i+1,text:red.apply(line)})).filter(x=>!extracted.has(x.line-1))}));
- const result={problem:safeProblem,expected:safeExpected,redactionPairs:red.pairs(),lineCount:lines.length,bytes,blocks:blocks.length,contextWindows,
- groups:groupList.map((g,index)=>({id:index+1,count:g.occurrences.length,
- occurrences:g.occurrences.map(o=>({start:o.start+1,end:o.end+1,text:red.apply(o.text)})),
- representative:{start:g.representative.start+1,end:g.representative.end+1,text:red.apply(g.representative.text)},
- context:lines.slice(Math.max(0,g.representative.start-opts.context),g.representative.start).map((t,j)=>({line:Math.max(0,g.representative.start-opts.context)+j+1,text:red.apply(t)})).concat(lines.slice(g.representative.end+1,Math.min(lines.length,g.representative.end+opts.context+1)).map((t,j)=>({line:g.representative.end+j+2,text:red.apply(t)})))})),
- redactionSummary,redactionTotal,omittedRepeated,omittedOther:lines.reduce((n,_,i)=>n+(!included.has(i)&&!extracted.has(i)?1:0),0),hasErrors:blocks.length>0,fullLog,
- grouping:opts.relaxed?'Relaxed (timestamp / level prefix ignored)':'Exact original text',context:opts.context};
- return result;
+ const groupList=[...groups.values()].map((occ,id)=>{
+  const occurrences=occ.map(o=>({start:o.start+1,end:o.end+1,text:safeLines.slice(o.start,o.end+1).join('\n')}));
+  const representative=occurrences[0],b=occ[0],surrounding=[];
+  for(let i=Math.max(0,b.start-context);i<=Math.min(lines.length-1,b.end+context);i++)if(!extracted.has(i)&&safeLines[i].trim())surrounding.push({line:i+1,text:safeLines[i]});
+  return {id:id+1,count:occ.length,occurrences,representative,context:surrounding};
+ });
+ const contextMap=new Map();for(const g of groupList)for(const line of g.context){if(!contextMap.has(line.line))contextMap.set(line.line,{...line,groupIds:[]});contextMap.get(line.line).groupIds.push(g.id);}
+ const contextLines=[...contextMap.values()].sort((a,b)=>a.line-b.line);
+ const contextWindows=contextLines.length?[{start:contextLines[0].line,end:contextLines[contextLines.length-1].line,lines:contextLines}]:[];
+ const omittedRepeated=blocks.reduce((n,b)=>n+b.end-b.start+1,0)-groupList.reduce((n,g)=>n+g.representative.end-g.representative.start+1,0);
+ return {problem:safeProblem,expected:safeExpected,lineCount:lines.length,bytes,blocks:blocks.length,contextWindows,groups:groupList,
+ redactionSummary:red.summary(),redactionTotal:red.total(),omittedRepeated,
+ omittedOther:lines.reduce((n,_,i)=>n+(!extracted.has(i)&&!contextMap.has(i+1)?1:0),0),hasErrors:blocks.length>0,fullLog,
+ grouping:opts.relaxed?'Relaxed (timestamp / level prefix ignored)':'Exact original text',context};
 }
 self.onmessage=e=>{const {id,input,opts}=e.data;try{self.postMessage({id,type:'result',result:process(input,opts)})}catch(err){self.postMessage({id,type:'error',message:err.message})}};
 }
@@ -86,28 +122,88 @@ const $=id=>document.getElementById(id);let currentResult=null,worker=null,worke
 function stopWorker(){if(worker){worker.terminate();worker=null}if(workerUrl){URL.revokeObjectURL(workerUrl);workerUrl=null}}
 function bytes(s){return new TextEncoder().encode(s).length}function updateMeta(){const s=$('logInput').value;const n=s? s.replace(/\r\n?/g,'\n').split('\n').length:0;$('lineMeta').textContent=n.toLocaleString()+' lines';$('sizeMeta').textContent=formatBytes(bytes(s))+' / 5 MiB';$('inputBadge').textContent=s?'Input loaded':'No input';}
 function formatBytes(n){return n<1024?n+' B':(n/1024).toFixed(1)+' KiB'}function setStatus(msg,kind=''){const el=$('status');el.className='status '+kind;el.textContent=msg}
-function invalidate(){job++;stopWorker();$('cancel').disabled=true;currentResult=null;reportMd='';reportText='';$('reportBadge').textContent='Out of date';$('report').innerHTML='<div class="report-empty"><div><div class="emptyicon">↻</div><strong>Input changed</strong><p>Generate a new report to reflect your latest edits.</p></div></div>';}
+function invalidate(){job++;stopWorker();$('generate').disabled=false;$('cancel').disabled=true;currentResult=null;reportMd='';reportText='';$('reportBadge').textContent='Out of date';$('report').innerHTML='<div class="report-empty"><div><div class="emptyicon">↻</div><strong>Input changed</strong><p>Generate a new report to reflect your latest edits.</p></div></div>';}
 $('logInput').addEventListener('input',()=>{updateMeta();invalidate();});
 ['context','groupMode','maskEmail','maskHome','customSecrets','problem','expected'].forEach(id=>$(id).addEventListener('input',invalidate));
 ['groupMode','maskEmail','maskHome'].forEach(id=>$(id).addEventListener('change',invalidate));
 function opts(){return {context:Math.max(0,Math.min(20,Number($('context').value)||0)),relaxed:$('groupMode').value==='relaxed',maskEmail:$('maskEmail').checked,maskHome:$('maskHome').checked,custom:$('customSecrets').value.split(/\r?\n/).filter(Boolean),problem:$('problem').value,expected:$('expected').value}}
-function generate(){const input=$('logInput').value;if(!input.trim()){setStatus('Add a log or load a synthetic sample first.','error');return}if(bytes(input)>5*1024*1024){setStatus('Input exceeds 5 MiB. Nothing was truncated; remove content or choose a smaller file.','error');return}stopWorker();const thisJob=++job;const blob=new Blob([workerSource],{type:'text/javascript'});workerUrl=URL.createObjectURL(blob);worker=new Worker(workerUrl);$('generate').disabled=true;$('cancel').disabled=false;$('reportBadge').textContent='Processing';$('report').innerHTML='<div class="report-empty"><div><span class="spinner"></span>Processing locally…<p class="hint">Progress is indeterminate while extraction and redaction run.</p></div></div>';setStatus('Processing locally. You can cancel at any time.');worker.onmessage=e=>{if(e.data.id!==thisJob||thisJob!==job)return;stopWorker();$('generate').disabled=false;$('cancel').disabled=true;if(e.data.type==='error'){setStatus(e.data.message,'error');$('reportBadge').textContent='Error';return}currentResult=e.data.result;renderReport(currentResult);setStatus('Report generated. Review every redaction before sharing.','good');$('reportBadge').textContent='Ready'};worker.onerror=()=>{if(thisJob!==job)return;worker=null;$('generate').disabled=false;$('cancel').disabled=true;setStatus('Processing failed. Try a smaller or valid UTF-8 text input.','error');$('reportBadge').textContent='Error'};worker.postMessage({id:thisJob,input,opts:opts()});}
+function generate(){const input=$('logInput').value;if(!input.trim()){setStatus('Add a log or load a synthetic sample first.','error');return}if(bytes(input)>5*1024*1024){setStatus('Input exceeds 5 MiB. Nothing was truncated; remove content or choose a smaller file.','error');return}stopWorker();const thisJob=++job;const blob=new Blob([workerSource],{type:'text/javascript'});workerUrl=URL.createObjectURL(blob);worker=new Worker(workerUrl);$('generate').disabled=true;$('cancel').disabled=false;$('reportBadge').textContent='Processing';$('report').innerHTML='<div class="report-empty"><div><span class="spinner"></span>Processing locally…<p class="hint">Progress is indeterminate while extraction and redaction run.</p></div></div>';setStatus('Processing locally. You can cancel at any time.');worker.onmessage=e=>{if(e.data.id!==thisJob||thisJob!==job)return;stopWorker();$('generate').disabled=false;$('cancel').disabled=true;if(e.data.type==='error'){setStatus(e.data.message,'error');$('reportBadge').textContent='Error';return}currentResult=e.data.result;renderReport(currentResult);setStatus('Report generated. Review every redaction before sharing.','good');$('reportBadge').textContent='Ready'};worker.onerror=()=>{if(thisJob!==job)return;stopWorker();$('generate').disabled=false;$('cancel').disabled=true;setStatus('Processing failed. Try a smaller or valid UTF-8 text input.','error');$('reportBadge').textContent='Error'};worker.postMessage({id:thisJob,input,opts:opts()});}
 $('generate').addEventListener('click',generate);$('cancel').addEventListener('click',()=>{stopWorker();job++;$('generate').disabled=false;$('cancel').disabled=true;$('reportBadge').textContent='Cancelled';setStatus('Processing cancelled. No partial report was kept.','error');$('report').innerHTML='<div class="report-empty"><div><strong>Cancelled</strong><p>Generate again when ready.</p></div></div>'});
-$('fileInput').addEventListener('change',async e=>{const f=e.target.files[0];if(!f)return;if(f.size>5*1024*1024){setStatus('File exceeds 5 MiB. It was not read or truncated.','error');e.target.value='';return}try{const text=await f.text();if(bytes(text)>5*1024*1024)throw Error('Decoded text exceeds 5 MiB.');$('logInput').value=text;updateMeta();invalidate();setStatus('Loaded '+f.name+' locally. File name is not included unless you add it yourself.','good')}catch(err){setStatus(err.message||'Could not read this file.','error')}e.target.value=''});
-$('dropzone').addEventListener('dragover',e=>{e.preventDefault();$('dropzone').classList.add('over')});$('dropzone').addEventListener('dragleave',()=> $('dropzone').classList.remove('over'));$('dropzone').addEventListener('drop',e=>{e.preventDefault();$('dropzone').classList.remove('over');const f=e.dataTransfer.files[0];if(!f)return;if(!/\.(log|txt)$/i.test(f.name)){setStatus('Choose a .log or .txt file.','error');return}if(f.size>5*1024*1024){setStatus('File exceeds 5 MiB. It was not read or truncated.','error');return}f.text().then(t=>{if(bytes(t)>5*1024*1024){setStatus('Decoded text exceeds 5 MiB.','error');return}$('logInput').value=t;updateMeta();invalidate();setStatus('Loaded '+f.name+' locally.','good')}).catch(()=>setStatus('Could not read dropped file.','error'))});
+async function loadFile(f){
+ if(!f)return;
+ if(!/\.(log|txt)$/i.test(f.name)){setStatus('Choose a .log or .txt file.','error');return;}
+ if(f.size>5*1024*1024){setStatus('File exceeds 5 MiB. It was not read or truncated.','error');return;}
+ invalidate();const readJob=job;setStatus('Reading file locally…');
+ try{const text=await f.text();if(readJob!==job)return;if(bytes(text)>5*1024*1024)throw Error('Decoded text exceeds 5 MiB.');$('logInput').value=text;updateMeta();invalidate();setStatus('Loaded '+f.name+' locally.','good');}
+ catch(err){if(readJob===job)setStatus(err.message||'Could not read file.','error');}
+}
+$('fileInput').addEventListener('change',e=>{loadFile(e.target.files[0]);e.target.value='';});
+$('dropzone').addEventListener('dragover',e=>{e.preventDefault();$('dropzone').classList.add('over')});
+$('dropzone').addEventListener('dragleave',()=> $('dropzone').classList.remove('over'));
+$('dropzone').addEventListener('drop',e=>{e.preventDefault();$('dropzone').classList.remove('over');loadFile(e.dataTransfer.files[0]);});
 $('clear').addEventListener('click',()=>{$('logInput').value='';$('problem').value='';$('expected').value='';$('customSecrets').value='';invalidate();updateMeta();$('reportBadge').textContent='Not generated';setStatus('Cleared. Nothing was saved.');});document.querySelectorAll('[data-sample]').forEach(b=>b.addEventListener('click',()=>{$('logInput').value=samples[b.dataset.sample];updateMeta();invalidate();setStatus('Loaded synthetic '+b.textContent+' sample.','good')}));
-function safeFence(text){const runs=text.match(/`+/g)||[];return '`'.repeat(Math.max(3,...runs.map(x=>x.length+1)))}function fenced(text){const f=safeFence(text);return f+'text\n'+text+'\n'+f}
-function buildReport(r,excluded=new Set()){const problem=r.problem||'',expected=r.expected||'';let out=`# ErrorBrief report\n\n> This report extracts recognizable error patterns. It does not diagnose the underlying problem. First appearance is not proof of root cause.\n\n`;if(problem)out+=`## Problem description\n\n${problem}\n\n`;if(expected)out+=`## Expected behaviour\n\n${expected}\n\n`;out+=`## Summary\n\n- Original line count: ${r.lineCount}\n- Detected error blocks: ${r.blocks}\n- Error groups included: ${r.groups.filter(g=>!excluded.has(g.id)).length}\n- Grouping: ${r.grouping}\n- Context: ${r.context} lines before and after\n\n`;if(!r.hasErrors)out+='No recognizable errors were found by the configured heuristics. This is not proof that the log contains no problem. Use the complete redacted log export for review.\n\n';for(const g of r.groups){if(excluded.has(g.id))continue;out+=`## Group ${g.id} — ${g.count} occurrence${g.count===1?'':'s'}\n\n- Original line(s): ${g.occurrences.map(o=>o.start===o.end?o.start:`${o.start}–${o.end}`).join(', ')}\n\n### Representative error block\n\n${fenced(g.representative.text)}\n\n`;const seen=new Set([g.representative.text]);const variants=g.occurrences.slice(1).filter(o=>{if(seen.has(o.text))return false;seen.add(o.text);return true});if(variants.length){out+=`### Distinct original variants\n\n`;for(const o of variants)out+=`- Lines ${o.start}${o.end!==o.start?'–'+o.end:''}:\n\n${fenced(o.text)}\n\n`}}
-
-if(r.contextWindows.some(w=>w.lines.length)){out+=`## Merged surrounding context (original line references)\n\n`;for(const w of r.contextWindows){if(w.lines.length)out+=`### Lines ${w.start}–${w.end}\n\n${w.lines.map(x=>`- **L${x.line}:** ${x.text}`).join('\n')}\n\n`}}out+=`## Redaction summary\n\n`;if(r.redactionSummary.length)out+=r.redactionSummary.map(x=>`- ${x.category}: ${x.count} replacement${x.count===1?'':'s'}`).join('\n')+'\n';else out+='- No automatic or custom matches were detected.\n';out+='\nAutomatic detection can miss secrets. Review before sharing.\n\n';const excludedOcc=r.groups.filter(g=>excluded.has(g.id)).reduce((n,g)=>n+g.count,0);out+=`## Omission summary\n\n- Additional occurrences grouped (distinct variants retained): ${r.groups.filter(g=>!excluded.has(g.id)).reduce((n,g)=>n+Math.max(0,g.count-1),0)}\n- Other original lines outside representative context windows: ${r.omittedOther}\n- Occurrences in explicitly excluded groups: ${excludedOcc}\n\n`;if(excluded.size)out+=`Excluded group IDs: ${[...excluded].join(', ')}. These groups were deliberately omitted by the reviewer.\n\n`;out+='---\nGenerated locally by ErrorBrief. No root-cause diagnosis is implied.\n';return out}
-function renderReport(r){const el=$('report');el.textContent='';const wrap=document.createElement('div');wrap.className='reportcontent';const stats=document.createElement('div');stats.className='summarygrid';[['Lines',r.lineCount],['Error groups',r.groups.length],['Redactions',r.redactionTotal]].forEach(([k,v])=>{const d=document.createElement('div');d.className='stat';const b=document.createElement('b');b.textContent=v;const s=document.createElement('span');s.textContent=k;d.append(b,s);stats.append(d)});wrap.append(stats);const reduction=document.createElement('p');reduction.className='hint';const repeats=r.groups.reduce((n,g)=>n+g.count-1,0);reduction.textContent=r.blocks+' error occurrence(s) → '+r.groups.length+' group(s). '+repeats+' repeated occurrence(s) collapsed; original line references retained.';wrap.append(reduction);
-if(!r.hasErrors){const n=document.createElement('div');n.className='noerrors';n.textContent='No recognizable errors found. No errors or diagnoses were invented. You can still download the complete redacted log.';wrap.append(n)}
-for(const g of r.groups){const d=document.createElement('details');d.className='group';d.open=true;const sum=document.createElement('summary');const left=document.createElement('span');const strong=document.createElement('strong');strong.textContent='Group '+g.id+' · lines '+g.occurrences.map(o=>o.start+(o.end!==o.start?'–'+o.end:'')).join(', ');const small=document.createElement('small');small.textContent=g.count>1?(r.grouping.startsWith('Relaxed')?'Similar blocks · prefixes ignored':'Repeated block'):'Single occurrence';left.append(strong,small);const count=document.createElement('span');count.className='count';count.textContent=g.count+' occurrence'+(g.count===1?'':'s');sum.append(left,count);d.append(sum);const body=document.createElement('div');body.className='groupbody';const l=document.createElement('div');l.className='blocklabel';l.textContent='Representative · original lines '+g.representative.start+'–'+g.representative.end;const code=document.createElement('pre');code.className='code';code.textContent=g.representative.text;body.append(l,code);if(g.occurrences.length>1){const v=document.createElement('details');v.className='variant';const vs=document.createElement('summary');vs.textContent='Inspect '+(g.occurrences.length-1)+' other occurrence(s)';v.append(vs);g.occurrences.slice(1).forEach(o=>{const p=document.createElement('pre');p.className='code';p.textContent=`Lines ${o.start}–${o.end}\n${o.text}`;v.append(p)});body.append(v)}d.append(body);wrap.append(d)}
-if(r.contextWindows.some(w=>w.lines.length)){const cx=document.createElement('details');cx.className='group';const cs=document.createElement('summary');cs.textContent='Merged surrounding context';cx.append(cs);r.contextWindows.forEach(w=>{if(!w.lines.length)return;const p=document.createElement('pre');p.className='code';p.textContent=w.lines.map(x=>`L${x.line}  ${x.text}`).join('\n');cx.append(p)});wrap.append(cx)}
-const red=document.createElement('div');red.className='redactions';const title=document.createElement('strong');title.textContent='Redaction review';red.append(title);const ul=document.createElement('ul');if(r.redactionSummary.length)r.redactionSummary.forEach(x=>{const li=document.createElement('li');li.textContent=x.category+': '+x.count+' replacement(s)';ul.append(li)});else{const li=document.createElement('li');li.textContent='No matches detected.';ul.append(li)}red.append(ul);const warn=document.createElement('p');warn.className='warning';warn.textContent='Automatic detection can miss secrets. Review before sharing.';red.append(warn);wrap.append(red);
-const excl=document.createElement('details');excl.className='excluded';const es=document.createElement('summary');es.textContent='Exclude groups from exported report (optional)';excl.append(es);r.groups.forEach(g=>{const label=document.createElement('label');const cb=document.createElement('input');cb.type='checkbox';cb.dataset.exclude=String(g.id);cb.addEventListener('change',updateExports);label.append(cb,document.createTextNode('Exclude group '+g.id+' ('+g.count+' occurrence(s))'));excl.append(label)});wrap.append(excl);
-const buttons=document.createElement('div');buttons.className='reportactions';[['Copy report','copy'],['Download .md','md'],['Download .txt','txt'],['Download complete redacted log','full']].forEach(([label,act])=>{const b=document.createElement('button');b.className='btn'+(act==='copy'?' primary':'');b.textContent=label;b.addEventListener('click',()=>exportAction(act));buttons.append(b)});wrap.append(buttons);el.append(wrap);updateExports();}
-function selectedExclusions(){return new Set([...document.querySelectorAll('[data-exclude]:checked')].map(x=>Number(x.dataset.exclude)))}function updateExports(){if(!currentResult)return;reportMd=buildReport(currentResult,selectedExclusions());reportText=reportMd.replace(/^#{1,6}\s/gm,'').replace(/```text\n|```\n/g,'');}
+function safeFence(text){let longest=2;for(const match of text.matchAll(/`+/g))longest=Math.max(longest,match[0].length);return '`'.repeat(longest+1)}
+function fenced(text){const f=safeFence(text);return f+'text\n'+text+'\n'+f}
+function lineRefs(occurrences,detailed=false){const format=o=>o.start===o.end?String(o.start):`${o.start}–${o.end}`;return detailed||occurrences.length<=12?occurrences.map(format).join(', '):occurrences.slice(0,6).map(format).join(', ')+', …, '+occurrences.slice(-3).map(format).join(', ')+` (${occurrences.length} total; all references in detailed export)`;}
+function reportGroups(r,excluded,detailed){const selected=r.groups.filter(g=>!excluded.has(g.id));return detailed?selected:selected.slice(0,20);}
+function clipped(text,detailed){if(detailed)return text;const lines=text.split('\n');const short=lines.slice(0,80).join('\n').slice(0,12000);return short===text?text:short+'\n[Preview shortened; use detailed report or complete redacted log for full text.]';}
+function buildReport(r,excluded=new Set(),detailed=false,plain=false){
+ const groups=reportGroups(r,excluded,detailed),ids=new Set(groups.map(g=>g.id));
+ const block=text=>plain?text:fenced(text),heading=text=>plain?text:'## '+text;
+ const repeats=groups.reduce((n,g)=>n+g.count-1,0);
+ let out=(plain?'ErrorBrief report':'# ErrorBrief report')+'\n\n';
+ out+=`${r.lineCount} source lines · ${r.blocks} error occurrences · ${groups.length}/${r.groups.length} groups included · ${repeats} repeats grouped\n`;
+ out+=`${r.grouping}. Review redactions before sharing; no root-cause diagnosis.\n\n`;
+ if(r.problem)out+=heading('Problem')+'\n'+block(r.problem)+'\n\n';
+ if(r.expected)out+=heading('Expected')+'\n'+block(r.expected)+'\n\n';
+ if(!r.hasErrors)out+='No recognizable errors found. This does not prove the log is healthy. Use the complete redacted log for review.\n\n';
+ for(const g of groups){
+  out+=heading(`Group ${g.id} — ${g.count} occurrence${g.count===1?'':'s'}`)+`\nOriginal line(s): ${lineRefs(g.occurrences,detailed)}\n`+block(clipped(g.representative.text,detailed))+'\n\n';
+  if(detailed){const seen=new Set([g.representative.text]);const variants=g.occurrences.filter(o=>{if(seen.has(o.text))return false;seen.add(o.text);return true;});if(variants.length){out+=heading('Distinct original variants')+'\n';for(const o of variants)out+=`Lines ${o.start}–${o.end}\n${block(o.text)}\n\n`;}}
+ }
+ const context=r.contextWindows.flatMap(w=>w.lines).filter(line=>!line.groupIds||line.groupIds.some(id=>ids.has(id)));
+ if(context.length)out+=heading('Surrounding context')+'\n'+block(context.map(x=>`L${x.line}: ${x.text}`).join('\n'))+'\n\n';
+ out+='Redactions: '+(r.redactionSummary.map(x=>`${x.category} ${x.count}`).join(', ')||'no matches detected')+'.\n';
+ if(excluded.size)out+=`Excluded group IDs: ${[...excluded].join(', ')}.\n`;
+ const limited=r.groups.filter(g=>!excluded.has(g.id)).length-groups.length;
+ if(limited)out+=`${limited} additional groups omitted from compact report; enable detailed export to include them.\n`;
+ if(!detailed&&groups.some(g=>g.count>1)&&r.grouping.startsWith('Relaxed'))out+='Compact mode shows one representative per group; differing timestamp/level variants are available in detailed export.\n';
+ return out;
+}
+function renderReport(r){
+ const el=$('report');el.textContent='';const wrap=document.createElement('div');wrap.className='reportcontent';
+ const stats=document.createElement('div');stats.className='summarygrid';
+ [['Source lines',r.lineCount],['Error groups',r.groups.length],['Redactions',r.redactionTotal]].forEach(([k,v])=>{const d=document.createElement('div');d.className='stat';const b=document.createElement('b');b.textContent=v;const s=document.createElement('span');s.textContent=k;d.append(b,s);stats.append(d)});wrap.append(stats);
+ const repeats=r.groups.reduce((n,g)=>n+g.count-1,0),reduction=document.createElement('p');reduction.className='hint';reduction.textContent=`${r.blocks} error occurrences → ${r.groups.length} groups. ${repeats} repeats grouped. Original evidence remains in the complete redacted log.`;wrap.append(reduction);
+ const size=document.createElement('p');size.id='reportSize';size.className='hint';wrap.append(size);
+ const detailLabel=document.createElement('label');detailLabel.className='hint';const detailed=document.createElement('input');detailed.type='checkbox';detailed.id='detailedExport';detailed.addEventListener('change',updateExports);detailLabel.append(detailed,document.createTextNode(' Detailed export: all groups, all line references and distinct variants'));wrap.append(detailLabel);
+ const buttons=document.createElement('div');buttons.className='reportactions';[['Copy report','copy'],['Download .md','md'],['Download .txt','txt'],['Download complete redacted log','full']].forEach(([label,act])=>{const b=document.createElement('button');b.className='btn'+(act==='copy'?' primary':'');b.textContent=label;b.addEventListener('click',()=>exportAction(act));buttons.append(b)});wrap.append(buttons);
+ if(!r.hasErrors){const n=document.createElement('div');n.className='noerrors';n.textContent='No recognizable errors found. No errors or diagnoses were invented. You can still download the complete redacted log.';wrap.append(n)}
+ const groups=document.createElement('div');wrap.append(groups);let displayed=0;
+ function appendGroup(g){
+  const d=document.createElement('details');d.className='group';
+  const sum=document.createElement('summary'),left=document.createElement('span'),strong=document.createElement('strong'),small=document.createElement('small');
+  strong.textContent=`Group ${g.id} · ${clipped(g.representative.text,false).split('\n')[0].slice(0,100)}`;
+  small.textContent='Lines '+lineRefs(g.occurrences);left.append(strong,small);
+  const count=document.createElement('span');count.className='count';count.textContent=g.count+' occurrence'+(g.count===1?'':'s');sum.append(left,count);d.append(sum);
+  const body=document.createElement('div');body.className='groupbody';let built=false;
+  function populate(){if(built)return;built=true;
+   const code=document.createElement('pre');code.className='code';code.textContent=g.representative.text;code.textContent=clipped(code.textContent,false);body.append(code);
+   const label=document.createElement('label');label.className='hint';const cb=document.createElement('input');cb.type='checkbox';cb.dataset.exclude=String(g.id);cb.addEventListener('change',updateExports);label.append(cb,document.createTextNode(' Exclude this group from report exports'));body.append(label);
+   if(g.count>1){const v=document.createElement('details');v.className='variant';const vs=document.createElement('summary');vs.textContent=`Inspect ${g.count} original occurrences`;v.append(vs);let shown=0;const list=document.createElement('div'),more=document.createElement('button');more.className='btn';more.textContent='Show next 25 occurrences';function next(){for(const o of g.occurrences.slice(shown,shown+25)){const p=document.createElement('pre');p.className='code';p.textContent=`Lines ${o.start}–${o.end}\n${clipped(o.text,false)}`;list.append(p)}shown=Math.min(shown+25,g.count);more.hidden=shown>=g.count;}more.addEventListener('click',next);v.append(list,more);v.addEventListener('toggle',()=>{if(v.open&&!shown)next()});body.append(v);}
+   d.append(body);
+  }
+  d.addEventListener('toggle',()=>{if(d.open)populate()});if(displayed<3){populate();d.open=true;}groups.append(d);displayed++;
+ }
+ const more=document.createElement('button');more.className='btn';
+ function nextGroups(){for(const g of r.groups.slice(displayed,displayed+20))appendGroup(g);more.hidden=displayed>=r.groups.length;more.textContent=`Show next groups (${displayed}/${r.groups.length} shown)`;}
+ more.addEventListener('click',nextGroups);nextGroups();wrap.append(more);
+ if(r.contextWindows.some(w=>w.lines.length)){const cx=document.createElement('details');cx.className='group';const cs=document.createElement('summary');cs.textContent='Surrounding context';cx.append(cs);let built=false;cx.addEventListener('toggle',()=>{if(!cx.open||built)return;built=true;const p=document.createElement('pre');p.className='code';p.textContent=clipped(r.contextWindows.flatMap(w=>w.lines).map(x=>`L${x.line} ${x.text}`).join('\n'),false);cx.append(p)});wrap.append(cx);}
+ const red=document.createElement('div');red.className='redactions';const title=document.createElement('strong');title.textContent='Redaction review';red.append(title);const ul=document.createElement('ul');const rows=r.redactionSummary.length?r.redactionSummary.map(x=>x.category+': '+x.count+' replacement(s)'):['No credential matches detected. This is not a guarantee that the log is safe to share.'];for(const row of rows){const li=document.createElement('li');li.textContent=row;ul.append(li)}red.append(ul);const warn=document.createElement('p');warn.className='warning';warn.textContent='Automatic detection can miss secrets. Add custom literal masks for internal hostnames, usernames or other values you want removed.';red.append(warn);wrap.append(red);
+ el.append(wrap);updateExports();
+}
+function selectedExclusions(){return new Set([...document.querySelectorAll('[data-exclude]:checked')].map(x=>Number(x.dataset.exclude)))}
+function updateExports(){if(!currentResult)return;const detailed=$('detailedExport')?.checked||false,excluded=selectedExclusions();reportMd=buildReport(currentResult,excluded,detailed);reportText=buildReport(currentResult,excluded,detailed,true);const size=$('reportSize');if(size){const n=bytes(reportMd),original=currentResult.bytes;size.textContent=`Markdown export: ${formatBytes(n)} / original ${formatBytes(original)}. `+(n<original?`${Math.round((1-n/original)*100)}% fewer bytes.`:'Report formatting adds overhead for short or mostly unique logs.');}}
 async function copyText(text){try{await navigator.clipboard.writeText(text);setStatus('Copied to clipboard. Review before sharing.','good')}catch(e){const ta=document.createElement('textarea');ta.value=text;ta.style.position='fixed';ta.style.opacity='0';document.body.append(ta);ta.select();let ok=false;try{ok=document.execCommand('copy')}catch(_){}ta.remove();setStatus(ok?'Copied using local clipboard fallback.':'Clipboard access was blocked. Select the report text and copy manually.',ok?'good':'error')}}
 function download(name,text,type){const blob=new Blob([text],{type});const url=URL.createObjectURL(blob);const a=document.createElement('a');a.href=url;a.download=name;document.body.append(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(url),1000);setStatus('Download prepared: '+name,'good')}
 function exportAction(a){if(!currentResult)return;updateExports();if(a==='copy')copyText(reportMd);else if(a==='md')download('errorbrief-report.md',reportMd,'text/markdown;charset=utf-8');else if(a==='txt')download('errorbrief-report.txt',reportText,'text/plain;charset=utf-8');else download('errorbrief-redacted-log.txt',currentResult.fullLog,'text/plain;charset=utf-8')}
