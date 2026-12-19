@@ -144,3 +144,41 @@ test('file metadata and all report-editing controls invalidate stale results', (
   assert.match(html, /function stopWorker\(\)/);
   assert.match(html, /URL\.revokeObjectURL\(workerUrl\)/);
 });
+
+function exportReport(result, excluded = new Set()) {
+  const source = html.slice(html.indexOf('function safeFence('), html.indexOf('function renderReport('));
+  return vm.runInNewContext(source + ';buildReport(result, excluded)', { result, excluded, Set });
+}
+const postgres = '2026-12-18T17:25:12.711Z ERROR [postgres-primary] host=db-prod-01 pid=18422 db=orders_prod user=app_writer trace_id=tr_99481a7c sqlstate=40P01 detail="Process 18422 waits for ShareLock on transaction 9481203; blocked by process 18390." query="UPDATE orders SET status = $1 WHERE id = $3"';
+test('duplicate PostgreSQL errors group despite final blank line', () => {
+  const r = run(`${postgres}\n${postgres}\n`, {context: 3});
+  assert.equal(r.groups.length, 1);
+  assert.equal(r.groups[0].count, 2);
+  assert.deepEqual(Array.from(r.groups[0].occurrences, o => [o.start,o.end]), [[1,1],[2,2]]);
+  assert.equal(r.omittedRepeated, 1);
+  assert.equal(r.fullLog, `${postgres}\n${postgres}\n`);
+});
+test('compact export prints identical blocks once and retains occurrence references', () => {
+  const r = run(`${postgres}\n${postgres}`);
+  const report = exportReport(r);
+  assert.equal(report.split(postgres).length - 1, 1);
+  assert.match(report, /2 occurrences/);
+  assert.match(report, /Original line\(s\): 1, 2/);
+});
+test('internal blank lines and stack frame differences are preserved', () => {
+  const block = 'ERROR FailureException: bad\n\n at app.A.run(A.java:1)';
+  const r = run(`${block}\n\n${block}\n\n`);
+  assert.equal(r.groups.length, 1);
+  assert.equal(r.groups[0].representative.text, block);
+  assert.equal(run(`${block}\n${block.replace('A.java:1','A.java:2')}`).groups.length, 2);
+});
+test('relaxed exports retain distinct evidence but do not repeat identical variants', () => {
+  const a='2026-01-01 10:00:00 ERROR - BoomException: same';
+  const b='2026-01-01 10:01:00 ERROR - BoomException: same';
+  const r=run(`${a}\n${b}\n${b}`, {relaxed:true});
+  const report=exportReport(r);
+  assert.equal(report.split(a).length-1,1);
+  assert.equal(report.split(b).length-1,1);
+  assert.match(report,/Distinct original variants/);
+  assert.doesNotMatch(exportReport(r,new Set([1])),/BoomException/);
+});
